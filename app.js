@@ -13,6 +13,7 @@
   const MAX_BUFFERED_BYTES = 256 * 1024;
   const MAX_AUTH_FAILURES = 5;
   const HOST_STORAGE_KEY = "sc_host_session";
+  const HOST_HISTORY_KEY = "sc_session_history";
 
   const $ = (id) => document.getElementById(id);
 
@@ -46,6 +47,7 @@
   let lastTickAt = 0;
   let telemetryTimer = null;
   let wakeLock = null;
+  let pendingKickPeerId = null;
 
   // Participant state
   let clientPeer = null;
@@ -214,6 +216,97 @@
     } catch (_) {}
   }
 
+  // ---------------- SESSION HISTORY (LOCALSTORAGE) ----------------
+
+  function loadSessionHistory() {
+    try {
+      const raw = localStorage.getItem(HOST_HISTORY_KEY);
+      if (!raw) return [];
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed) ? parsed : [];
+    } catch (_) {
+      return [];
+    }
+  }
+
+  function saveSessionHistory(items) {
+    try {
+      localStorage.setItem(HOST_HISTORY_KEY, JSON.stringify(items.slice(0, 100)));
+    } catch (_) {}
+  }
+
+  function upsertSessionHistory(code, patch) {
+    const items = loadSessionHistory();
+    const idx = items.findIndex((item) => item.code === code);
+    if (idx >= 0) {
+      items[idx] = { ...items[idx], ...patch };
+    } else {
+      items.unshift({
+        code,
+        startedAt: Date.now(),
+        endedAt: null,
+        durationMs: 0,
+        peakPcs: 0,
+        status: "Running",
+        ...patch,
+      });
+    }
+    saveSessionHistory(items);
+    renderSessionHistory();
+  }
+
+  function formatDateTime(ts) {
+    if (!ts) return "—";
+    try {
+      return new Date(ts).toLocaleString([], {
+        month: "short",
+        day: "2-digit",
+        hour: "2-digit",
+        minute: "2-digit",
+        second: "2-digit",
+      });
+    } catch (_) {
+      return "—";
+    }
+  }
+
+  function renderSessionHistory() {
+    const items = loadSessionHistory();
+    const badge = $("history-total-badge");
+    const emptyEl = $("history-empty");
+    const wrapEl = $("history-table-wrap");
+    const tbody = $("history-tbody");
+
+    badge.textContent = `${items.length} ${items.length === 1 ? "Session" : "Sessions"}`;
+    if (items.length === 0) {
+      emptyEl.classList.remove("hidden");
+      wrapEl.classList.add("hidden");
+      tbody.innerHTML = "";
+      return;
+    }
+
+    emptyEl.classList.add("hidden");
+    wrapEl.classList.remove("hidden");
+    tbody.innerHTML = "";
+
+    for (const item of items) {
+      const tr = document.createElement("tr");
+      const dur = item.status === "Running"
+        ? formatDuration(Date.now() - item.startedAt)
+        : formatDuration(item.durationMs || 0);
+      const pillClass = item.status === "Running" ? "pill-ok" : "pill-wait";
+      tr.innerHTML = `
+        <td class="mono">${escapeHtml(item.code || "")}</td>
+        <td>${escapeHtml(formatDateTime(item.startedAt))}</td>
+        <td>${escapeHtml(item.endedAt ? formatDateTime(item.endedAt) : "Active now")}</td>
+        <td class="mono">${escapeHtml(dur)}</td>
+        <td>${Number(item.peakPcs || 0)}</td>
+        <td><span class="pill ${pillClass}">${escapeHtml(item.status || "Ended")}</span></td>
+      `;
+      tbody.appendChild(tr);
+    }
+  }
+
   // ---------------- HOST LOGIC ----------------
 
   function startHostSession(savedSession = null) {
@@ -235,6 +328,12 @@
       hostStartedAt = Date.now();
       saveHostSessionState();
     }
+
+    upsertSessionHistory(hostCode, {
+      startedAt: hostStartedAt,
+      endedAt: null,
+      status: "Running",
+    });
 
     $("host-session-code").textContent = hostCode;
     $("host-session-pass").textContent = hostPassword;
@@ -337,6 +436,13 @@
 
     $("metric-pcs").textContent = `${approvedCount} / ${MAX_PARTICIPANTS}`;
     $("metric-pcs-sub").textContent = `${liveCount} live · ${stalledCount} stalled`;
+    if (approvedCount > 0) {
+      const hist = loadSessionHistory();
+      const cur = hist.find((h) => h.code === hostCode);
+      if (cur && approvedCount > (cur.peakPcs || 0)) {
+        upsertSessionHistory(hostCode, { peakPcs: approvedCount });
+      }
+    }
 
     const kbps = hostBytesWindow / 1024;
     const mbps = (hostBytesWindow * 8) / (1024 * 1024);
@@ -532,10 +638,17 @@
           <span class="status-dot"></span>
           <span class="tile-name">${escapeHtml(pState.name)}</span>
         </div>
-        <span class="tile-stats">Connected</span>
+        <div class="tile-right">
+          <span class="tile-stats">Connected</span>
+          <button class="tile-kick-btn" type="button" title="Remove participant">✕</button>
+        </div>
       </div>
     `;
     tile.addEventListener("click", () => openFocus(pState.peerId));
+    tile.querySelector(".tile-kick-btn").addEventListener("click", (e) => {
+      e.stopPropagation();
+      openKickModal(pState.peerId);
+    });
 
     pState.tileEl = tile;
     pState.imgEl = tile.querySelector("img");
@@ -544,12 +657,28 @@
     applyGridFilters();
   }
 
-  function kickParticipant(peerId) {
+  function openKickModal(peerId) {
     const pState = hostParticipants.get(peerId);
     if (!pState) return;
+    pendingKickPeerId = peerId;
+    $("kick-target-name").textContent = pState.name;
+    $("kick-reason-input").value = "";
+    $("kick-modal").classList.remove("hidden");
+    setTimeout(() => $("kick-reason-input").focus(), 30);
+  }
+
+  function closeKickModal() {
+    pendingKickPeerId = null;
+    $("kick-modal").classList.add("hidden");
+  }
+
+  function kickParticipant(peerId, reasonText = "Disconnected by Host.") {
+    const pState = hostParticipants.get(peerId);
+    if (!pState) return;
+    const cleanReason = (reasonText || "").trim() || "Removed by Host.";
     try {
       if (pState.conn.open) {
-        pState.conn.send({ type: "REJECTED", reason: "Disconnected by Host.", fatal: true });
+        pState.conn.send({ type: "REJECTED", reason: `Removed by Host: ${cleanReason}`, fatal: true });
       }
       pState.conn.close();
     } catch (_) {}
@@ -630,8 +759,22 @@
   }
 
   function cleanupHost(clearStorage = true) {
+    const wasActive = hostActive;
+    const endedCode = hostCode;
+    const startedAt = hostStartedAt;
     hostActive = false;
-    if (clearStorage) clearHostSessionState();
+    if (clearStorage) {
+      clearHostSessionState();
+      if (wasActive && endedCode) {
+        const now = Date.now();
+        upsertSessionHistory(endedCode, {
+          endedAt: now,
+          durationMs: Math.max(0, now - startedAt),
+          status: "Ended",
+        });
+      }
+    }
+    closeKickModal();
     closeFocus();
     releaseHostWakeLock();
     if (telemetryTimer) {
@@ -1006,10 +1149,28 @@
   };
   $("btn-close-focus").onclick = closeFocus;
   $("btn-kick-focus").onclick = () => {
-    if (focusedPeerId) kickParticipant(focusedPeerId);
+    if (focusedPeerId) openKickModal(focusedPeerId);
+  };
+  $("btn-cancel-kick").onclick = closeKickModal;
+  $("btn-cancel-kick-x").onclick = closeKickModal;
+  $("btn-confirm-kick").onclick = () => {
+    if (!pendingKickPeerId) return;
+    const reason = $("kick-reason-input").value.trim() || "Removed by Host.";
+    const targetId = pendingKickPeerId;
+    closeKickModal();
+    kickParticipant(targetId, reason);
+  };
+  $("kick-reason-input").addEventListener("keydown", (e) => {
+    if (e.key === "Enter") $("btn-confirm-kick").click();
+  });
+  $("btn-clear-history").onclick = () => {
+    saveSessionHistory([]);
+    renderSessionHistory();
   };
   $("btn-start-share").onclick = startParticipantShare;
   $("btn-stop-share").onclick = () => stopParticipantShare("Stopped by participant.", true);
+
+  renderSessionHistory();
 
   window.addEventListener("beforeunload", () => {
     if (hostPeer && !hostPeer.destroyed) {

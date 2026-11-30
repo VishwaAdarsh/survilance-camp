@@ -746,6 +746,94 @@ input::placeholder {
   white-space: nowrap;
 }
 
+.tile-right {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.tile-kick-btn {
+  background: rgba(239, 68, 68, 0.16);
+  color: #fca5a5;
+  border: 1px solid rgba(239, 68, 68, 0.35);
+  border-radius: 6px;
+  width: 22px;
+  height: 22px;
+  display: grid;
+  place-items: center;
+  font-size: 0.72rem;
+  font-weight: 700;
+  cursor: pointer;
+  line-height: 1;
+  transition: background 0.15s ease, color 0.15s ease;
+}
+
+.tile-kick-btn:hover {
+  background: var(--danger);
+  color: #fff;
+}
+
+/* ---------------- SESSION HISTORY TABLE ---------------- */
+
+.history-card {
+  margin-top: 18px;
+}
+
+.history-header {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 12px;
+  margin-bottom: 14px;
+}
+
+.history-header h3 {
+  margin: 0 0 4px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.history-empty {
+  color: var(--muted);
+  font-size: 0.9rem;
+  padding: 20px 0 6px;
+}
+
+.history-table-wrap {
+  overflow-x: auto;
+}
+
+.history-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.86rem;
+}
+
+.history-table th,
+.history-table td {
+  text-align: left;
+  padding: 10px 12px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+  white-space: nowrap;
+}
+
+.history-table th {
+  font-size: 0.74rem;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--muted);
+}
+
+.history-table tr:last-child td {
+  border-bottom: none;
+}
+
+.modal-sm {
+  width: min(460px, 94vw);
+}
+
 /* ---------------- JOIN & FOCUS MODAL ---------------- */
 
 .join-card {

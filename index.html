@@ -141,6 +141,33 @@
           </label>
         </div>
       </details>
+
+      <!-- SESSION HISTORY LOG -->
+      <section id="session-history-card" class="card glass-card history-card">
+        <div class="history-header">
+          <div>
+            <h3>Session History <span id="history-total-badge" class="badge">0 Sessions</span></h3>
+            <p class="hint">Saved locally in this browser. Tracks every created session's code, start/end time, and duration.</p>
+          </div>
+          <button id="btn-clear-history" class="btn btn-ghost btn-sm">Clear History</button>
+        </div>
+        <div id="history-empty" class="history-empty">No sessions recorded yet. Start a Host session to begin tracking.</div>
+        <div id="history-table-wrap" class="history-table-wrap hidden">
+          <table class="history-table">
+            <thead>
+              <tr>
+                <th>Session Code</th>
+                <th>Started</th>
+                <th>Ended</th>
+                <th>Duration</th>
+                <th>Peak PCs</th>
+                <th>Status</th>
+              </tr>
+            </thead>
+            <tbody id="history-tbody"></tbody>
+          </table>
+        </div>
+      </section>
     </main>
 
     <!-- HOST VIEW -->
@@ -330,6 +357,27 @@
         </div>
       </div>
       <img id="focus-img" alt="Focused participant screen" />
+    </div>
+  </div>
+
+  <!-- REMOVE PARTICIPANT WITH REASON MODAL -->
+  <div id="kick-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="kick-modal-title">
+    <div class="modal-content modal-sm glass-card">
+      <div class="modal-header">
+        <strong id="kick-modal-title">Remove Participant</strong>
+        <button id="btn-cancel-kick-x" class="btn btn-ghost btn-sm" aria-label="Close">✕</button>
+      </div>
+      <p class="hint">Removing <strong id="kick-target-name">Participant</strong> from this session. They will see the reason below:</p>
+      <div class="form-stack">
+        <label>
+          Reason for removal
+          <input id="kick-reason-input" type="text" placeholder="e.g. Unauthorized PC, duplicate tab, rule violation..." maxlength="140" autocomplete="off" />
+        </label>
+        <div class="modal-actions">
+          <button id="btn-cancel-kick" class="btn btn-secondary">Cancel</button>
+          <button id="btn-confirm-kick" class="btn btn-danger">Delete &amp; Disconnect</button>
+        </div>
+      </div>
     </div>
   </div>
 
