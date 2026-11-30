@@ -1,0 +1,236 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Surveillance Camp Web (Secured P2P)</title>
+  <link rel="stylesheet" href="styles.css" />
+  <!-- PeerJS for zero-server WebRTC signaling -->
+  <script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand-dot"></span>
+        <h1>Surveillance Camp <span class="badge">Web P2P · DTLS Encrypted</span></h1>
+      </div>
+      <div class="topbar-actions">
+        <button id="btn-back-home" class="btn btn-ghost hidden">Home</button>
+      </div>
+    </header>
+
+    <!-- LANDING VIEW -->
+    <main id="view-landing" class="view">
+      <section class="hero">
+        <h2>Browser-Based Screen Monitoring</h2>
+        <p class="subtitle">
+          Zero server hardware required. End-to-end DTLS encrypted WebRTC DataChannels with session password protection, 6-hour auto-recovery, and adaptive streaming (480×270 @ 1.5 FPS grid, 1280×720 @ 10 FPS focus).
+        </p>
+      </section>
+
+      <div class="card-grid">
+        <div class="card action-card">
+          <h3>Host a Session</h3>
+          <p>Create a password-protected monitoring room for up to 30 PCs with manual approval, live CPU/RAM/network telemetry, and focus view.</p>
+          <div class="form-stack">
+            <label>
+              Session Password (leave blank to auto-generate)
+              <input id="host-password-input" type="text" placeholder="Auto-generated strong password" autocomplete="off" />
+            </label>
+            <button id="btn-go-host" class="btn btn-primary">Start Host Dashboard</button>
+          </div>
+        </div>
+
+        <div class="card action-card">
+          <h3>Join a Session</h3>
+          <p>Enter the session code and password from your Host, confirm consent, and share your screen in one click.</p>
+          <button id="btn-go-join" class="btn btn-secondary">Join as Participant</button>
+        </div>
+      </div>
+
+      <details class="card ice-settings">
+        <summary>Network &amp; TURN Relay Settings (Optional — for mobile hotspots / strict Wi-Fi)</summary>
+        <p class="hint">
+          By default, free Google STUN servers are used. If participants on mobile hotspots or strict Wi-Fi fail to connect, paste free TURN credentials (e.g. Metered.ca or Cloudflare Calls).
+        </p>
+        <div class="form-row">
+          <label>
+            TURN Server URL
+            <input id="turn-url" type="text" placeholder="turn:global.relay.metered.ca:80" />
+          </label>
+          <label>
+            TURN Username
+            <input id="turn-user" type="text" placeholder="Optional username" />
+          </label>
+          <label>
+            TURN Credential
+            <input id="turn-pass" type="password" placeholder="Optional password" />
+          </label>
+        </div>
+      </details>
+    </main>
+
+    <!-- HOST VIEW -->
+    <main id="view-host" class="view hidden">
+      <div class="host-header card">
+        <div class="host-meta">
+          <div>
+            <span class="label">Session Code</span>
+            <strong id="host-session-code" class="mono">Generating...</strong>
+          </div>
+          <div>
+            <span class="label">Password</span>
+            <strong id="host-session-pass" class="mono">---</strong>
+          </div>
+          <div>
+            <span class="label">Uptime</span>
+            <strong id="host-uptime" class="mono">00:00:00</strong>
+          </div>
+          <div>
+            <span class="label">Signaling</span>
+            <span id="host-status" class="pill pill-wait">Initializing...</span>
+          </div>
+          <div>
+            <span class="label">Wake Lock</span>
+            <span id="host-wakelock" class="pill pill-wait">Checking...</span>
+          </div>
+        </div>
+        <div class="host-controls">
+          <label class="checkbox-inline">
+            <input id="host-require-approval" type="checkbox" checked />
+            Require manual approval
+          </label>
+          <button id="btn-copy-link" class="btn btn-secondary" disabled>Copy Join Info</button>
+          <button id="btn-end-host" class="btn btn-danger">End Session</button>
+        </div>
+      </div>
+
+      <!-- LIVE SYSTEM & NETWORK MONITORING PANEL -->
+      <div class="telemetry-strip">
+        <div class="metric-card">
+          <span class="label">Connected PCs</span>
+          <strong id="metric-pcs">0 / 30</strong>
+          <span id="metric-pcs-sub" class="sub">0 live · 0 stalled</span>
+        </div>
+        <div class="metric-card">
+          <span class="label">Network Bandwidth</span>
+          <strong id="metric-bw">0.00 Mbps</strong>
+          <span id="metric-bw-sub" class="sub">0.0 KB/s · 0.0 MB total</span>
+        </div>
+        <div class="metric-card">
+          <span class="label">Stream Throughput</span>
+          <strong id="metric-fps">0.0 fps</strong>
+          <span id="metric-fps-sub" class="sub">0 skipped (anti-lag)</span>
+        </div>
+        <div class="metric-card">
+          <span class="label">Host CPU / Loop Load</span>
+          <strong id="metric-cpu">0.0%</strong>
+          <span id="metric-cpu-sub" class="sub">0.00 ms/frame · 0 ms lag</span>
+          <div class="meter"><div id="bar-cpu" class="meter-fill"></div></div>
+        </div>
+        <div class="metric-card">
+          <span class="label">Host RAM (JS Heap)</span>
+          <strong id="metric-mem">-- MB</strong>
+          <span id="metric-mem-sub" class="sub">Active URLs: 0</span>
+          <div class="meter"><div id="bar-mem" class="meter-fill"></div></div>
+        </div>
+      </div>
+
+      <!-- DASHBOARD TOOLBAR -->
+      <div class="toolbar card">
+        <div class="toolbar-left">
+          <input id="filter-search" type="text" placeholder="Search PC name..." autocomplete="off" />
+          <select id="filter-status">
+            <option value="all">All Status</option>
+            <option value="live">Live Only</option>
+            <option value="stalled">Stalled Only</option>
+          </select>
+        </div>
+        <div class="toolbar-right">
+          <span class="pill pill-ok">Auto-Recovery Armed</span>
+          <label class="inline-select">
+            Grid:
+            <select id="grid-density">
+              <option value="6">Compact (6/row)</option>
+              <option value="5" selected>Standard (5/row)</option>
+              <option value="4">Large (4/row)</option>
+            </select>
+          </label>
+        </div>
+      </div>
+
+      <!-- Pending Approvals -->
+      <div id="approval-queue" class="card approval-bar hidden">
+        <div class="approval-header">
+          <strong>Awaiting Approval (<span id="approval-count">0</span>):</strong>
+          <button id="btn-approve-all" class="btn btn-primary btn-sm">Approve All</button>
+        </div>
+        <div id="approval-list" class="approval-list"></div>
+      </div>
+
+      <!-- 30-PC Grid -->
+      <div id="host-grid" class="screen-grid cols-5">
+        <div id="host-empty" class="empty-state">
+          Waiting for participants to join. Share the Join Info (link + password) above.
+        </div>
+      </div>
+    </main>
+
+    <!-- PARTICIPANT VIEW -->
+    <main id="view-join" class="view hidden">
+      <div class="card join-card">
+        <h2>Join Surveillance Session</h2>
+        <div class="form-stack">
+          <label>
+            Session Code
+            <input id="join-code" type="text" placeholder="e.g. SC-A1B2C3" autocomplete="off" />
+          </label>
+          <label>
+            Session Password
+            <input id="join-password" type="password" placeholder="Password from Host" autocomplete="off" />
+          </label>
+          <label>
+            Your Name / PC Name
+            <input id="join-name" type="text" placeholder="e.g. Lab-PC-01" maxlength="40" />
+          </label>
+          <label class="consent-box">
+            <input id="join-consent" type="checkbox" />
+            <span>I consent to share my screen with the Host for this session. I can stop sharing at any time.</span>
+          </label>
+          <div class="join-actions">
+            <button id="btn-start-share" class="btn btn-primary">Share Screen &amp; Join</button>
+            <button id="btn-stop-share" class="btn btn-danger hidden">Stop Sharing</button>
+          </div>
+        </div>
+
+        <div id="join-status-box" class="status-box hidden">
+          <span id="join-status-pill" class="pill pill-wait">Connecting...</span>
+          <p id="join-status-text" class="hint"></p>
+        </div>
+
+        <video id="local-preview" class="local-preview hidden" autoplay muted playsinline></video>
+      </div>
+    </main>
+  </div>
+
+  <!-- FOCUS MODAL -->
+  <div id="focus-modal" class="modal hidden">
+    <div class="modal-content">
+      <div class="modal-header">
+        <div>
+          <strong id="focus-title">Participant</strong>
+          <span id="focus-meta" class="hint"></span>
+        </div>
+        <div class="modal-actions">
+          <button id="btn-kick-focus" class="btn btn-danger">Disconnect PC</button>
+          <button id="btn-close-focus" class="btn btn-secondary">Back to Grid</button>
+        </div>
+      </div>
+      <img id="focus-img" alt="Focused participant screen" />
+    </div>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>
