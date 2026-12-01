@@ -66,6 +66,7 @@
   let lastThumb = null;
   let lastSentAt = 0;
   let connectStartedAt = 0;
+  let connectAttemptTimer = null;
   let captureFrameFn = null;
 
   function showView(name) {
@@ -78,6 +79,7 @@
   function getIceConfig() {
     const iceServers = [
       { urls: "stun:stun.l.google.com:19302" },
+      { urls: "stun:stun.cloudflare.com:3478" },
     ];
     const turnUrl = turnUrlInput.value.trim();
     if (turnUrl) {
@@ -86,7 +88,12 @@
       if (turnPassInput.value) entry.credential = turnPassInput.value;
       iceServers.push(entry);
     }
-    return { iceServers, iceCandidatePoolSize: 2 };
+    return {
+      iceServers,
+      iceCandidatePoolSize: 4,
+      bundlePolicy: "max-bundle",
+      rtcpMuxPolicy: "require",
+    };
   }
 
   function randomToken(len) {
@@ -888,19 +895,41 @@
   function openDataChannelToHost() {
     if (userStopped || !lastJoinArgs || !hasLiveCaptureTrack() || !clientPeer || !clientPeer.open) return;
     const { code, password, name } = lastJoinArgs;
+    if (connectAttemptTimer) {
+      clearTimeout(connectAttemptTimer);
+      connectAttemptTimer = null;
+    }
     if (clientConn) {
       try { clientConn.close(); } catch (_) {}
       clientConn = null;
     }
+
+    setJoinStatus("wait", "Connecting P2P...", "Negotiating direct WebRTC link with Host...");
 
     clientConn = clientPeer.connect(codeToPeerId(code), {
       reliable: true,
       metadata: { name },
     });
 
+    // If PeerJS signaling drops an offer or ICE stalls, retry after 5s instead of hanging 30s
+    let opened = false;
+    connectAttemptTimer = setTimeout(() => {
+      connectAttemptTimer = null;
+      if (!opened && !userStopped && hasLiveCaptureTrack()) {
+        setJoinStatus("wait", "Retrying Fast...", "Signaling/ICE took >5s, retrying connection...");
+        openDataChannelToHost();
+      }
+    }, 5000);
+
     clientConn.on("open", () => {
+      opened = true;
+      if (connectAttemptTimer) {
+        clearTimeout(connectAttemptTimer);
+        connectAttemptTimer = null;
+      }
       reconnectDelayMs = 1500;
       lastPongAt = Date.now();
+      setJoinStatus("wait", "Authenticating...", "Link open. Verifying session password...");
       clientConn.send({ type: "HELLO", name, password });
 
       keepaliveTimer = setInterval(() => {
@@ -1081,6 +1110,10 @@
     userStopped = stopCapture;
     isApproved = false;
     lastThumb = null;
+    if (connectAttemptTimer) {
+      clearTimeout(connectAttemptTimer);
+      connectAttemptTimer = null;
+    }
     if (keepaliveTimer) {
       clearInterval(keepaliveTimer);
       keepaliveTimer = null;
