@@ -67,6 +67,7 @@
   let lastSentAt = 0;
   let connectStartedAt = 0;
   let connectAttemptTimer = null;
+  let connectAttemptSeq = 0;
   let captureFrameFn = null;
 
   function showView(name) {
@@ -353,6 +354,7 @@
 
     hostPeer = new Peer(codeToPeerId(hostCode), {
       config: getIceConfig(),
+      pingInterval: 4000,
       debug: 1,
     });
 
@@ -408,6 +410,10 @@
     const perfNow = performance.now();
     const loopLagMs = Math.max(0, perfNow - lastTickAt - 1000);
     lastTickAt = perfNow;
+
+    if (hostPeer && hostPeer.disconnected && !hostPeer.destroyed) {
+      try { hostPeer.reconnect(); } catch (_) {}
+    }
 
     $("host-uptime").textContent = formatDuration(Date.now() - hostStartedAt);
 
@@ -875,7 +881,7 @@
 
   function prewarmClientPeer() {
     if (clientPeer && !clientPeer.destroyed) return;
-    clientPeer = new Peer({ config: getIceConfig(), debug: 1 });
+    clientPeer = new Peer({ config: getIceConfig(), pingInterval: 4000, debug: 1 });
     clientPeer.on("disconnected", () => {
       if (!userStopped && clientPeer && !clientPeer.destroyed) {
         try { clientPeer.reconnect(); } catch (_) {}
@@ -883,7 +889,10 @@
     });
     clientPeer.on("error", (err) => {
       if (hasLiveCaptureTrack() && !userStopped) {
-        scheduleParticipantReconnect(`Host unreachable (${err.type || err.message}). Retrying...`);
+        const msg = err && err.type === "peer-unavailable"
+          ? "Host session not online yet (keep Host dashboard open). Retrying..."
+          : `Host unreachable (${err.type || err.message}). Retrying...`;
+        scheduleParticipantReconnect(msg);
       }
     });
   }
@@ -894,6 +903,7 @@
 
   function openDataChannelToHost() {
     if (userStopped || !lastJoinArgs || !hasLiveCaptureTrack() || !clientPeer || !clientPeer.open) return;
+    const myAttempt = ++connectAttemptSeq;
     const { code, password, name } = lastJoinArgs;
     if (connectAttemptTimer) {
       clearTimeout(connectAttemptTimer);
@@ -906,22 +916,27 @@
 
     setJoinStatus("wait", "Connecting P2P...", "Negotiating direct WebRTC link with Host...");
 
-    clientConn = clientPeer.connect(codeToPeerId(code), {
+    const conn = clientPeer.connect(codeToPeerId(code), {
       reliable: true,
       metadata: { name },
     });
+    clientConn = conn;
 
-    // If PeerJS signaling drops an offer or ICE stalls, retry after 5s instead of hanging 30s
     let opened = false;
     connectAttemptTimer = setTimeout(() => {
       connectAttemptTimer = null;
+      if (myAttempt !== connectAttemptSeq) return;
       if (!opened && !userStopped && hasLiveCaptureTrack()) {
         setJoinStatus("wait", "Retrying Fast...", "Signaling/ICE took >5s, retrying connection...");
         openDataChannelToHost();
       }
     }, 5000);
 
-    clientConn.on("open", () => {
+    conn.on("open", () => {
+      if (myAttempt !== connectAttemptSeq) {
+        try { conn.close(); } catch (_) {}
+        return;
+      }
       opened = true;
       if (connectAttemptTimer) {
         clearTimeout(connectAttemptTimer);
@@ -930,19 +945,21 @@
       reconnectDelayMs = 1500;
       lastPongAt = Date.now();
       setJoinStatus("wait", "Authenticating...", "Link open. Verifying session password...");
-      clientConn.send({ type: "HELLO", name, password });
+      conn.send({ type: "HELLO", name, password });
 
+      if (keepaliveTimer) clearInterval(keepaliveTimer);
       keepaliveTimer = setInterval(() => {
-        if (!clientConn || !clientConn.open) return;
+        if (myAttempt !== connectAttemptSeq || !conn.open) return;
         if (Date.now() - lastPongAt > PONG_TIMEOUT_MS) {
           scheduleParticipantReconnect("Host heartbeat timeout. Reconnecting...");
           return;
         }
-        try { clientConn.send({ type: "PING", ts: Date.now() }); } catch (_) {}
+        try { conn.send({ type: "PING", ts: Date.now() }); } catch (_) {}
       }, PING_INTERVAL_MS);
     });
 
-    clientConn.on("data", (msg) => {
+    conn.on("data", (msg) => {
+      if (myAttempt !== connectAttemptSeq) return;
       if (!msg || typeof msg !== "object") return;
       lastPongAt = Date.now();
       if (msg.type === "PONG") return;
@@ -967,8 +984,14 @@
       }
     });
 
-    clientConn.on("close", () => scheduleParticipantReconnect("Connection dropped. Reconnecting..."));
-    clientConn.on("error", () => scheduleParticipantReconnect("Connection error. Reconnecting..."));
+    conn.on("close", () => {
+      if (myAttempt !== connectAttemptSeq) return;
+      scheduleParticipantReconnect("Connection dropped. Reconnecting...");
+    });
+    conn.on("error", () => {
+      if (myAttempt !== connectAttemptSeq) return;
+      scheduleParticipantReconnect("Connection error. Reconnecting...");
+    });
   }
 
   function connectParticipantPeer() {
