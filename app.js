@@ -2,6 +2,7 @@
   "use strict";
 
   const MAX_PARTICIPANTS = 30;
+  const SIGNALING_BROKER_URL = "wss://broker.emqx.io:8084/mqtt";
   const GRID_PROFILE = { width: 480, height: 270, fps: 1.5, quality: 0.68 };
   const FOCUS_PROFILE = { width: 1280, height: 720, fps: 10, quality: 0.82 };
   const IDLE_HEARTBEAT_MS = 4000;
@@ -29,14 +30,14 @@
   const turnPassInput = $("turn-pass");
 
   // Host state
-  let hostPeer = null;
+  let hostMqtt = null;
   let hostCode = "";
   let hostPassword = "";
   let hostActive = false;
   let hostStartedAt = 0;
   let hostRequireApproval = true;
-  let hostParticipants = new Map(); // peerId -> participant state
-  let authFailures = new Map(); // peerId -> count
+  let hostParticipants = new Map(); // clientId -> participant state
+  let authFailures = new Map(); // clientId -> count
   let focusedPeerId = null;
   let hostBytesWindow = 0;
   let hostFramesWindow = 0;
@@ -50,8 +51,12 @@
   let pendingKickPeerId = null;
 
   // Participant state
-  let clientPeer = null;
-  let clientConn = null;
+  let clientMqtt = null;
+  let clientMqttReady = false;
+  let clientId = "";
+  let clientPc = null;
+  let clientDc = null;
+  let clientPendingIce = [];
   let localStream = null;
   let captureWorker = null;
   let clientWakeLock = null;
@@ -116,8 +121,18 @@
     return `${randomToken(4)}-${randomToken(4)}`;
   }
 
-  function codeToPeerId(code) {
-    return "surveillance-camp-" + code.trim().toUpperCase().replace(/[^A-Z0-9-]/g, "");
+  function topicToHost(code) {
+    return `sc/v2/${code.trim().toUpperCase()}/to-host`;
+  }
+
+  function topicToClient(code, id) {
+    return `sc/v2/${code.trim().toUpperCase()}/to-client/${id}`;
+  }
+
+  function sendJson(dc, obj) {
+    if (dc && dc.readyState === "open") {
+      dc.send(JSON.stringify(obj));
+    }
   }
 
   function formatDuration(ms) {
@@ -352,56 +367,247 @@
 
     acquireHostWakeLock();
 
-    hostPeer = new Peer(codeToPeerId(hostCode), {
-      config: getIceConfig(),
-      pingInterval: 4000,
-      debug: 1,
+    hostMqtt = mqtt.connect(SIGNALING_BROKER_URL, {
+      clientId: `sc-host-${hostCode}-${randomToken(4)}`,
+      clean: true,
+      reconnectPeriod: 2000,
+      connectTimeout: 8000,
+      keepalive: 20,
     });
 
-    hostPeer.on("open", () => {
-      $("host-status").textContent = "Secured (P2P Ready)";
-      $("host-status").className = "pill pill-ok";
-      $("btn-copy-link").disabled = false;
+    hostMqtt.on("connect", () => {
+      if (!hostActive) return;
+      hostMqtt.subscribe(topicToHost(hostCode), { qos: 0 }, (err) => {
+        if (err) {
+          $("host-status").textContent = "Signaling error";
+          $("host-status").className = "pill pill-err";
+          return;
+        }
+        $("host-status").textContent = "Secured (P2P Ready)";
+        $("host-status").className = "pill pill-ok";
+        $("btn-copy-link").disabled = false;
+      });
     });
 
-    hostPeer.on("disconnected", () => {
-      if (!hostActive || !hostPeer || hostPeer.destroyed) return;
+    hostMqtt.on("reconnect", () => {
+      if (!hostActive) return;
       $("host-status").textContent = "Reconnecting signaling...";
       $("host-status").className = "pill pill-wait";
-      setTimeout(() => {
-        if (hostActive && hostPeer && !hostPeer.destroyed && hostPeer.disconnected) {
-          try { hostPeer.reconnect(); } catch (_) {}
-        }
-      }, 2000);
     });
 
-    hostPeer.on("error", (err) => {
-      if (err && err.type === "unavailable-id" && hostActive) {
-        $("host-status").textContent = "Restoring session...";
-        $("host-status").className = "pill pill-wait";
-        setTimeout(() => {
-          if (hostActive) {
-            startHostSession({
-              code: hostCode,
-              password: hostPassword,
-              requireApproval: hostRequireApproval,
-              startedAt: hostStartedAt,
-            });
-          }
-        }, 2000);
-        return;
-      }
-      $("host-status").textContent = `Error: ${err.type || err.message}`;
+    hostMqtt.on("error", () => {
+      if (!hostActive) return;
+      $("host-status").textContent = "Signaling error (retrying)";
       $("host-status").className = "pill pill-err";
     });
 
-    hostPeer.on("connection", (conn) => {
-      handleHostIncomingConnection(conn);
+    hostMqtt.on("message", (_topic, payload) => {
+      if (!hostActive) return;
+      let msg = null;
+      try {
+        msg = JSON.parse(payload.toString());
+      } catch (_) {
+        return;
+      }
+      if (!msg || !msg.clientId) return;
+      handleHostSignalingMessage(msg);
     });
 
     lastTickAt = performance.now();
     telemetryTimer = setInterval(updateTelemetryTick, 1000);
     updateTelemetryTick();
+  }
+
+  async function handleHostSignalingMessage(msg) {
+    const cid = String(msg.clientId);
+
+    if (msg.type === "offer" && msg.sdp) {
+      if ((authFailures.get(cid) || 0) >= MAX_AUTH_FAILURES) {
+        if (hostMqtt && hostMqtt.connected) {
+          hostMqtt.publish(topicToClient(hostCode, cid), JSON.stringify({
+            type: "rejected",
+            reason: "Too many invalid password attempts.",
+          }));
+        }
+        return;
+      }
+
+      // Replace stale connection if same clientId reconnects
+      if (hostParticipants.has(cid)) {
+        removeParticipant(cid);
+      }
+
+      if (hostParticipants.size >= MAX_PARTICIPANTS) {
+        if (hostMqtt && hostMqtt.connected) {
+          hostMqtt.publish(topicToClient(hostCode, cid), JSON.stringify({
+            type: "rejected",
+            reason: "Session is full (30 PCs max).",
+          }));
+        }
+        return;
+      }
+
+      const pc = new RTCPeerConnection(getIceConfig());
+      const pState = {
+        peerId: cid,
+        pc,
+        dc: null,
+        pendingIce: [],
+        name: cid.slice(0, 14),
+        authenticated: false,
+        approved: false,
+        stalled: false,
+        decoding: false,
+        frameCount: 0,
+        lastFrameAt: 0,
+        lastSeenAt: Date.now(),
+        lastUrl: null,
+        tileEl: null,
+        imgEl: null,
+        statsEl: null,
+      };
+      hostParticipants.set(cid, pState);
+
+      pc.onicecandidate = (ev) => {
+        if (ev.candidate && hostMqtt && hostMqtt.connected) {
+          hostMqtt.publish(topicToClient(hostCode, cid), JSON.stringify({
+            type: "ice",
+            candidate: ev.candidate,
+          }));
+        }
+      };
+
+      pc.onconnectionstatechange = () => {
+        if (pc.connectionState === "failed" || pc.connectionState === "closed") {
+          removeParticipant(cid);
+        }
+      };
+
+      pc.ondatachannel = (ev) => {
+        const dc = ev.channel;
+        dc.binaryType = "arraybuffer";
+        pState.dc = dc;
+        setupHostDataChannel(pState, dc);
+      };
+
+      try {
+        await pc.setRemoteDescription(new RTCSessionDescription(msg.sdp));
+        for (const cand of pState.pendingIce) {
+          await pc.addIceCandidate(new RTCIceCandidate(cand));
+        }
+        pState.pendingIce = [];
+        const answer = await pc.createAnswer();
+        await pc.setLocalDescription(answer);
+        if (hostMqtt && hostMqtt.connected) {
+          hostMqtt.publish(topicToClient(hostCode, cid), JSON.stringify({
+            type: "answer",
+            sdp: pc.localDescription,
+          }));
+        }
+      } catch (_) {
+        removeParticipant(cid);
+      }
+      return;
+    }
+
+    if (msg.type === "ice" && msg.candidate) {
+      const pState = hostParticipants.get(cid);
+      if (!pState) return;
+      if (pState.pc.remoteDescription) {
+        try { await pState.pc.addIceCandidate(new RTCIceCandidate(msg.candidate)); } catch (_) {}
+      } else {
+        pState.pendingIce.push(msg.candidate);
+      }
+    }
+  }
+
+  function setupHostDataChannel(pState, dc) {
+    dc.onmessage = (ev) => {
+      pState.lastSeenAt = Date.now();
+      const data = ev.data;
+
+      if (data instanceof ArrayBuffer || ArrayBuffer.isView(data)) {
+        if (!pState.authenticated || !pState.approved) return;
+        if (pState.decoding) {
+          hostSkippedWindow += 1;
+          return;
+        }
+
+        const t0 = performance.now();
+        const bytes = data instanceof ArrayBuffer ? data : data.buffer;
+        hostBytesWindow += bytes.byteLength;
+        hostTotalBytes += bytes.byteLength;
+        hostFramesWindow += 1;
+        pState.frameCount += 1;
+        pState.lastFrameAt = Date.now();
+        pState.stalled = false;
+
+        const blob = new Blob([bytes], { type: "image/jpeg" });
+        const url = URL.createObjectURL(blob);
+        const oldUrl = pState.lastUrl;
+        pState.lastUrl = url;
+
+        ensureTile(pState);
+        pState.decoding = true;
+        pState.imgEl.onload = () => {
+          pState.decoding = false;
+          if (oldUrl) URL.revokeObjectURL(oldUrl);
+        };
+        pState.imgEl.onerror = () => {
+          pState.decoding = false;
+          if (oldUrl) URL.revokeObjectURL(oldUrl);
+        };
+        pState.imgEl.src = url;
+        pState.statsEl.textContent = `#${pState.frameCount} · ${(bytes.byteLength / 1024).toFixed(0)} KB`;
+
+        if (focusedPeerId === pState.peerId) {
+          $("focus-img").src = url;
+          $("focus-meta").textContent = `Frame #${pState.frameCount} (${(bytes.byteLength / 1024).toFixed(0)} KB)`;
+        }
+
+        renderTimeAccumMs += performance.now() - t0;
+        renderSamples += 1;
+        return;
+      }
+
+      if (typeof data === "string") {
+        let msg = null;
+        try { msg = JSON.parse(data); } catch (_) { return; }
+        if (!msg || typeof msg !== "object") return;
+
+        if (msg.type === "PING") {
+          sendJson(dc, { type: "PONG", ts: msg.ts || Date.now() });
+          return;
+        }
+
+        if (msg.type === "HELLO") {
+          const candidatePass = typeof msg.password === "string" ? msg.password : "";
+          if (candidatePass !== hostPassword) {
+            const fails = (authFailures.get(pState.peerId) || 0) + 1;
+            authFailures.set(pState.peerId, fails);
+            sendJson(dc, { type: "REJECTED", reason: "Invalid session password.", fatal: true });
+            setTimeout(() => removeParticipant(pState.peerId), 200);
+            return;
+          }
+
+          authFailures.delete(pState.peerId);
+          pState.authenticated = true;
+          if (msg.name) pState.name = String(msg.name).slice(0, 40);
+
+          if (!hostRequireApproval) {
+            pState.approved = true;
+            sendJson(dc, { type: "APPROVED", profile: GRID_PROFILE });
+            ensureTile(pState);
+          } else {
+            sendJson(dc, { type: "AWAITING_APPROVAL" });
+            renderApprovalQueue();
+          }
+        }
+      }
+    };
+
+    dc.onclose = () => removeParticipant(pState.peerId);
+    dc.onerror = () => removeParticipant(pState.peerId);
   }
 
   function updateTelemetryTick() {
@@ -410,10 +616,6 @@
     const perfNow = performance.now();
     const loopLagMs = Math.max(0, perfNow - lastTickAt - 1000);
     lastTickAt = perfNow;
-
-    if (hostPeer && hostPeer.disconnected && !hostPeer.destroyed) {
-      try { hostPeer.reconnect(); } catch (_) {}
-    }
 
     $("host-uptime").textContent = formatDuration(Date.now() - hostStartedAt);
 
@@ -516,129 +718,6 @@
     $("host-empty").classList.toggle("hidden", hasTiles && visibleCount > 0);
   }
 
-  function handleHostIncomingConnection(conn) {
-    if ((authFailures.get(conn.peer) || 0) >= MAX_AUTH_FAILURES) {
-      conn.on("open", () => {
-        conn.send({ type: "REJECTED", reason: "Too many invalid password attempts.", fatal: true });
-        setTimeout(() => conn.close(), 200);
-      });
-      return;
-    }
-
-    if (hostParticipants.size >= MAX_PARTICIPANTS) {
-      conn.on("open", () => {
-        conn.send({ type: "REJECTED", reason: "Session is full (30 PCs max).", fatal: true });
-        setTimeout(() => conn.close(), 200);
-      });
-      return;
-    }
-
-    const pState = {
-      peerId: conn.peer,
-      conn,
-      name: conn.metadata?.name || conn.peer.slice(0, 12),
-      authenticated: false,
-      approved: false,
-      stalled: false,
-      decoding: false,
-      frameCount: 0,
-      lastFrameAt: 0,
-      lastSeenAt: Date.now(),
-      lastUrl: null,
-      tileEl: null,
-      imgEl: null,
-      statsEl: null,
-    };
-
-    hostParticipants.set(conn.peer, pState);
-
-    conn.on("data", (data) => {
-      pState.lastSeenAt = Date.now();
-
-      if (data instanceof ArrayBuffer || ArrayBuffer.isView(data)) {
-        if (!pState.authenticated || !pState.approved) return;
-        if (pState.decoding) {
-          hostSkippedWindow += 1;
-          return;
-        }
-
-        const t0 = performance.now();
-        const bytes = data instanceof ArrayBuffer ? data : data.buffer;
-        hostBytesWindow += bytes.byteLength;
-        hostTotalBytes += bytes.byteLength;
-        hostFramesWindow += 1;
-        pState.frameCount += 1;
-        pState.lastFrameAt = Date.now();
-        pState.stalled = false;
-
-        const blob = new Blob([bytes], { type: "image/jpeg" });
-        const url = URL.createObjectURL(blob);
-        const oldUrl = pState.lastUrl;
-        pState.lastUrl = url;
-
-        ensureTile(pState);
-        pState.decoding = true;
-        pState.imgEl.onload = () => {
-          pState.decoding = false;
-          if (oldUrl) URL.revokeObjectURL(oldUrl);
-        };
-        pState.imgEl.onerror = () => {
-          pState.decoding = false;
-          if (oldUrl) URL.revokeObjectURL(oldUrl);
-        };
-        pState.imgEl.src = url;
-        pState.statsEl.textContent = `#${pState.frameCount} · ${(bytes.byteLength / 1024).toFixed(0)} KB`;
-
-        if (focusedPeerId === pState.peerId) {
-          $("focus-img").src = url;
-          $("focus-meta").textContent = `Frame #${pState.frameCount} (${(bytes.byteLength / 1024).toFixed(0)} KB)`;
-        }
-
-        renderTimeAccumMs += performance.now() - t0;
-        renderSamples += 1;
-        return;
-      }
-
-      if (data && typeof data === "object") {
-        if (data.type === "PING") {
-          if (conn.open) conn.send({ type: "PONG", ts: data.ts || Date.now() });
-          return;
-        }
-
-        if (data.type === "HELLO") {
-          const candidatePass = typeof data.password === "string" ? data.password : "";
-          if (candidatePass !== hostPassword) {
-            const fails = (authFailures.get(conn.peer) || 0) + 1;
-            authFailures.set(conn.peer, fails);
-            conn.send({ type: "REJECTED", reason: "Invalid session password.", fatal: true });
-            setTimeout(() => {
-              try { conn.close(); } catch (_) {}
-              removeParticipant(conn.peer);
-            }, 200);
-            return;
-          }
-
-          authFailures.delete(conn.peer);
-          pState.authenticated = true;
-          if (data.name) pState.name = String(data.name).slice(0, 40);
-
-          if (!hostRequireApproval) {
-            pState.approved = true;
-            conn.send({ type: "APPROVED", profile: GRID_PROFILE });
-            ensureTile(pState);
-          } else {
-            conn.send({ type: "AWAITING_APPROVAL" });
-            renderApprovalQueue();
-          }
-        }
-      }
-    });
-
-    const onDisconnect = () => removeParticipant(conn.peer);
-    conn.on("close", onDisconnect);
-    conn.on("error", onDisconnect);
-  }
-
   function ensureTile(pState) {
     if (pState.tileEl) return;
     $("host-empty").classList.add("hidden");
@@ -690,19 +769,20 @@
     const pState = hostParticipants.get(peerId);
     if (!pState) return;
     const cleanReason = (reasonText || "").trim() || "Removed by Host.";
-    try {
-      if (pState.conn.open) {
-        pState.conn.send({ type: "REJECTED", reason: `Removed by Host: ${cleanReason}`, fatal: true });
-      }
-      pState.conn.close();
-    } catch (_) {}
-    removeParticipant(peerId);
+    sendJson(pState.dc, { type: "REJECTED", reason: `Removed by Host: ${cleanReason}`, fatal: true });
+    setTimeout(() => removeParticipant(peerId), 100);
   }
 
   function removeParticipant(peerId) {
     const pState = hostParticipants.get(peerId);
     if (!pState) return;
     if (pState.lastUrl) URL.revokeObjectURL(pState.lastUrl);
+    if (pState.dc) {
+      try { pState.dc.close(); } catch (_) {}
+    }
+    if (pState.pc) {
+      try { pState.pc.close(); } catch (_) {}
+    }
     if (pState.tileEl) pState.tileEl.remove();
     hostParticipants.delete(peerId);
     if (focusedPeerId === peerId) closeFocus();
@@ -732,7 +812,7 @@
       const btnNo = document.createElement("button");
       btnNo.className = "btn btn-danger btn-sm";
       btnNo.textContent = "Reject";
-      btnNo.onclick = () => kickParticipant(p.peerId);
+      btnNo.onclick = () => kickParticipant(p.peerId, "Approval declined by Host.");
 
       item.append(label, btnOk, btnNo);
       list.appendChild(item);
@@ -741,9 +821,7 @@
 
   function approveParticipant(p) {
     p.approved = true;
-    if (p.conn.open) {
-      p.conn.send({ type: "APPROVED", profile: GRID_PROFILE });
-    }
+    sendJson(p.dc, { type: "APPROVED", profile: GRID_PROFILE });
     ensureTile(p);
     renderApprovalQueue();
   }
@@ -756,16 +834,14 @@
     $("focus-meta").textContent = "Requesting HD stream...";
     if (pState.lastUrl) $("focus-img").src = pState.lastUrl;
     $("focus-modal").classList.remove("hidden");
-    if (pState.conn.open) {
-      pState.conn.send({ type: "SET_PROFILE", profile: FOCUS_PROFILE });
-    }
+    sendJson(pState.dc, { type: "SET_PROFILE", profile: FOCUS_PROFILE });
   }
 
   function closeFocus() {
     if (focusedPeerId) {
       const pState = hostParticipants.get(focusedPeerId);
-      if (pState && pState.conn.open) {
-        pState.conn.send({ type: "SET_PROFILE", profile: GRID_PROFILE });
+      if (pState) {
+        sendJson(pState.dc, { type: "SET_PROFILE", profile: GRID_PROFILE });
       }
       focusedPeerId = null;
     }
@@ -797,7 +873,8 @@
     }
     for (const p of hostParticipants.values()) {
       if (p.lastUrl) URL.revokeObjectURL(p.lastUrl);
-      try { p.conn.close(); } catch (_) {}
+      try { if (p.dc) p.dc.close(); } catch (_) {}
+      try { if (p.pc) p.pc.close(); } catch (_) {}
       if (p.tileEl) p.tileEl.remove();
     }
     hostParticipants.clear();
@@ -808,9 +885,9 @@
     hostTotalBytes = 0;
     $("host-empty").classList.remove("hidden");
     $("approval-queue").classList.add("hidden");
-    if (hostPeer) {
-      try { hostPeer.destroy(); } catch (_) {}
-      hostPeer = null;
+    if (hostMqtt) {
+      try { hostMqtt.end(true); } catch (_) {}
+      hostMqtt = null;
     }
   }
 
@@ -849,8 +926,7 @@
     $("btn-start-share").disabled = true;
     setJoinStatus("wait", "Select Screen...", "Pre-warming signaling while you choose a screen...");
 
-    // Pre-warm PeerJS signaling in parallel with getDisplayMedia() so connection is instant
-    prewarmClientPeer();
+    prewarmClientSignaling(code);
 
     try {
       localStream = await navigator.mediaDevices.getDisplayMedia({
@@ -879,20 +955,59 @@
     connectParticipantPeer();
   }
 
-  function prewarmClientPeer() {
-    if (clientPeer && !clientPeer.destroyed) return;
-    clientPeer = new Peer({ config: getIceConfig(), pingInterval: 4000, debug: 1 });
-    clientPeer.on("disconnected", () => {
-      if (!userStopped && clientPeer && !clientPeer.destroyed) {
-        try { clientPeer.reconnect(); } catch (_) {}
-      }
+  function prewarmClientSignaling(code) {
+    if (!code) return;
+    if (clientMqtt && clientMqttReady) return;
+    if (clientMqtt) return;
+
+    clientId = `pc-${randomToken(8)}`;
+    clientMqttReady = false;
+    clientMqtt = mqtt.connect(SIGNALING_BROKER_URL, {
+      clientId: `sc-client-${clientId}`,
+      clean: true,
+      reconnectPeriod: 2000,
+      connectTimeout: 8000,
+      keepalive: 20,
     });
-    clientPeer.on("error", (err) => {
-      if (hasLiveCaptureTrack() && !userStopped) {
-        const msg = err && err.type === "peer-unavailable"
-          ? "Host session not online yet (keep Host dashboard open). Retrying..."
-          : `Host unreachable (${err.type || err.message}). Retrying...`;
-        scheduleParticipantReconnect(msg);
+
+    clientMqtt.on("connect", () => {
+      const targetCode = (lastJoinArgs && lastJoinArgs.code) || $("join-code").value.trim().toUpperCase();
+      if (!targetCode) return;
+      clientMqtt.subscribe(topicToClient(targetCode, clientId), { qos: 0 }, (err) => {
+        if (!err) {
+          clientMqttReady = true;
+          if (hasLiveCaptureTrack() && !userStopped && (!clientDc || clientDc.readyState !== "open")) {
+            openDataChannelToHost();
+          }
+        }
+      });
+    });
+
+    clientMqtt.on("message", async (_topic, payload) => {
+      let msg = null;
+      try { msg = JSON.parse(payload.toString()); } catch (_) { return; }
+      if (!msg) return;
+
+      if (msg.type === "rejected") {
+        stopParticipantShare(msg.reason || "Rejected by Host.", true);
+        return;
+      }
+      if (!clientPc) return;
+
+      if (msg.type === "answer" && msg.sdp) {
+        try {
+          await clientPc.setRemoteDescription(new RTCSessionDescription(msg.sdp));
+          for (const cand of clientPendingIce) {
+            await clientPc.addIceCandidate(new RTCIceCandidate(cand));
+          }
+          clientPendingIce = [];
+        } catch (_) {}
+      } else if (msg.type === "ice" && msg.candidate) {
+        if (clientPc.remoteDescription) {
+          try { await clientPc.addIceCandidate(new RTCIceCandidate(msg.candidate)); } catch (_) {}
+        } else {
+          clientPendingIce.push(msg.candidate);
+        }
       }
     });
   }
@@ -901,40 +1016,64 @@
     return Boolean(localStream && localStream.getVideoTracks().some((t) => t.readyState === "live"));
   }
 
-  function openDataChannelToHost() {
-    if (userStopped || !lastJoinArgs || !hasLiveCaptureTrack() || !clientPeer || !clientPeer.open) return;
+  async function openDataChannelToHost() {
+    if (userStopped || !lastJoinArgs || !hasLiveCaptureTrack() || !clientMqttReady || !clientMqtt) return;
     const myAttempt = ++connectAttemptSeq;
     const { code, password, name } = lastJoinArgs;
+
     if (connectAttemptTimer) {
       clearTimeout(connectAttemptTimer);
       connectAttemptTimer = null;
     }
-    if (clientConn) {
-      try { clientConn.close(); } catch (_) {}
-      clientConn = null;
+    if (clientDc) {
+      try { clientDc.close(); } catch (_) {}
+      clientDc = null;
     }
+    if (clientPc) {
+      try { clientPc.close(); } catch (_) {}
+      clientPc = null;
+    }
+    clientPendingIce = [];
 
     setJoinStatus("wait", "Connecting P2P...", "Negotiating direct WebRTC link with Host...");
 
-    const conn = clientPeer.connect(codeToPeerId(code), {
-      reliable: true,
-      metadata: { name },
-    });
-    clientConn = conn;
+    const pc = new RTCPeerConnection(getIceConfig());
+    clientPc = pc;
+    const dc = pc.createDataChannel("sc-stream", { ordered: true });
+    dc.binaryType = "arraybuffer";
+    clientDc = dc;
 
     let opened = false;
     connectAttemptTimer = setTimeout(() => {
       connectAttemptTimer = null;
       if (myAttempt !== connectAttemptSeq) return;
       if (!opened && !userStopped && hasLiveCaptureTrack()) {
-        setJoinStatus("wait", "Retrying Fast...", "Signaling/ICE took >5s, retrying connection...");
+        setJoinStatus("wait", "Retrying Fast...", "Host not responding yet, retrying handshake...");
         openDataChannelToHost();
       }
     }, 5000);
 
-    conn.on("open", () => {
+    pc.onicecandidate = (ev) => {
+      if (myAttempt !== connectAttemptSeq) return;
+      if (ev.candidate && clientMqtt && clientMqtt.connected) {
+        clientMqtt.publish(topicToHost(code), JSON.stringify({
+          type: "ice",
+          clientId,
+          candidate: ev.candidate,
+        }));
+      }
+    };
+
+    pc.onconnectionstatechange = () => {
+      if (myAttempt !== connectAttemptSeq) return;
+      if (pc.connectionState === "failed" || pc.connectionState === "disconnected") {
+        scheduleParticipantReconnect("WebRTC link interrupted. Reconnecting...");
+      }
+    };
+
+    dc.onopen = () => {
       if (myAttempt !== connectAttemptSeq) {
-        try { conn.close(); } catch (_) {}
+        try { dc.close(); } catch (_) {}
         return;
       }
       opened = true;
@@ -945,22 +1084,26 @@
       reconnectDelayMs = 1500;
       lastPongAt = Date.now();
       setJoinStatus("wait", "Authenticating...", "Link open. Verifying session password...");
-      conn.send({ type: "HELLO", name, password });
+      sendJson(dc, { type: "HELLO", name, password });
 
       if (keepaliveTimer) clearInterval(keepaliveTimer);
       keepaliveTimer = setInterval(() => {
-        if (myAttempt !== connectAttemptSeq || !conn.open) return;
+        if (myAttempt !== connectAttemptSeq || dc.readyState !== "open") return;
         if (Date.now() - lastPongAt > PONG_TIMEOUT_MS) {
           scheduleParticipantReconnect("Host heartbeat timeout. Reconnecting...");
           return;
         }
-        try { conn.send({ type: "PING", ts: Date.now() }); } catch (_) {}
+        sendJson(dc, { type: "PING", ts: Date.now() });
       }, PING_INTERVAL_MS);
-    });
+    };
 
-    conn.on("data", (msg) => {
+    dc.onmessage = (ev) => {
       if (myAttempt !== connectAttemptSeq) return;
+      if (typeof ev.data !== "string") return;
+      let msg = null;
+      try { msg = JSON.parse(ev.data); } catch (_) { return; }
       if (!msg || typeof msg !== "object") return;
+
       lastPongAt = Date.now();
       if (msg.type === "PONG") return;
 
@@ -982,21 +1125,35 @@
       } else if (msg.type === "REJECTED") {
         stopParticipantShare(msg.reason || "Rejected by Host.", Boolean(msg.fatal));
       }
-    });
+    };
 
-    conn.on("close", () => {
+    dc.onclose = () => {
       if (myAttempt !== connectAttemptSeq) return;
       scheduleParticipantReconnect("Connection dropped. Reconnecting...");
-    });
-    conn.on("error", () => {
+    };
+
+    dc.onerror = () => {
       if (myAttempt !== connectAttemptSeq) return;
       scheduleParticipantReconnect("Connection error. Reconnecting...");
-    });
+    };
+
+    try {
+      const offer = await pc.createOffer();
+      await pc.setLocalDescription(offer);
+      if (myAttempt === connectAttemptSeq && clientMqtt && clientMqtt.connected) {
+        clientMqtt.publish(topicToHost(code), JSON.stringify({
+          type: "offer",
+          clientId,
+          sdp: pc.localDescription,
+        }));
+      }
+    } catch (_) {
+      scheduleParticipantReconnect("Offer failed. Retrying...");
+    }
   }
 
   function connectParticipantPeer() {
     if (userStopped || !lastJoinArgs || !hasLiveCaptureTrack()) return;
-
     if (keepaliveTimer) {
       clearInterval(keepaliveTimer);
       keepaliveTimer = null;
@@ -1004,17 +1161,11 @@
 
     setJoinStatus("wait", "Connecting to Host...", "Establishing encrypted peer-to-peer WebRTC link.");
 
-    if (clientPeer && !clientPeer.destroyed) {
-      if (clientPeer.open) {
-        openDataChannelToHost();
-      } else {
-        clientPeer.once("open", openDataChannelToHost);
-      }
-      return;
+    if (clientMqtt && clientMqttReady) {
+      openDataChannelToHost();
+    } else {
+      prewarmClientSignaling(lastJoinArgs.code);
     }
-
-    prewarmClientPeer();
-    clientPeer.once("open", openDataChannelToHost);
   }
 
   function scheduleParticipantReconnect(reasonText) {
@@ -1066,8 +1217,8 @@
     URL.revokeObjectURL(workerUrl);
 
     captureFrameFn = () => {
-      if (!isApproved || !clientConn || !clientConn.open || video.readyState < 2) return;
-      if (clientConn.dataChannel && clientConn.dataChannel.bufferedAmount > MAX_BUFFERED_BYTES) return;
+      if (!isApproved || !clientDc || clientDc.readyState !== "open" || video.readyState < 2) return;
+      if (clientDc.bufferedAmount > MAX_BUFFERED_BYTES) return;
 
       const now = performance.now();
       thumbCtx.drawImage(video, 0, 0, 16, 9);
@@ -1088,9 +1239,9 @@
 
       canvas.toBlob(
         async (blob) => {
-          if (!blob || !clientConn || !clientConn.open) return;
+          if (!blob || !clientDc || clientDc.readyState !== "open") return;
           const buf = await blob.arrayBuffer();
-          clientConn.send(buf);
+          clientDc.send(buf);
           lastSentAt = performance.now();
         },
         "image/jpeg",
@@ -1133,6 +1284,7 @@
     userStopped = stopCapture;
     isApproved = false;
     lastThumb = null;
+    connectAttemptSeq += 1;
     if (connectAttemptTimer) {
       clearTimeout(connectAttemptTimer);
       connectAttemptTimer = null;
@@ -1161,14 +1313,19 @@
       $("local-preview").classList.add("hidden");
       $("btn-stop-share").classList.add("hidden");
       $("btn-start-share").disabled = false;
+      if (clientMqtt) {
+        try { clientMqtt.end(true); } catch (_) {}
+        clientMqtt = null;
+        clientMqttReady = false;
+      }
     }
-    if (clientConn) {
-      try { clientConn.close(); } catch (_) {}
-      clientConn = null;
+    if (clientDc) {
+      try { clientDc.close(); } catch (_) {}
+      clientDc = null;
     }
-    if (clientPeer) {
-      try { clientPeer.destroy(); } catch (_) {}
-      clientPeer = null;
+    if (clientPc) {
+      try { clientPc.close(); } catch (_) {}
+      clientPc = null;
     }
     setJoinStatus("wait", "Stopped", reasonText);
   }
@@ -1192,7 +1349,8 @@
   $("btn-go-host").onclick = () => startHostSession(null);
   $("btn-go-join").onclick = () => {
     showView("join");
-    prewarmClientPeer();
+    const code = $("join-code").value.trim().toUpperCase();
+    if (code) prewarmClientSignaling(code);
   };
   $("btn-back-home").onclick = () => {
     cleanupHost(true);
@@ -1256,8 +1414,8 @@
   renderSessionHistory();
 
   window.addEventListener("beforeunload", () => {
-    if (hostPeer && !hostPeer.destroyed) {
-      try { hostPeer.destroy(); } catch (_) {}
+    if (hostMqtt) {
+      try { hostMqtt.end(true); } catch (_) {}
     }
   });
 
@@ -1265,9 +1423,10 @@
   const params = new URLSearchParams(window.location.search);
   const invited = params.get("session");
   if (invited) {
-    $("join-code").value = invited.toUpperCase();
+    const code = invited.toUpperCase();
+    $("join-code").value = code;
     showView("join");
-    prewarmClientPeer();
+    prewarmClientSignaling(code);
   } else {
     const savedHost = loadHostSessionState();
     if (savedHost) {
