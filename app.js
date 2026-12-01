@@ -65,6 +65,8 @@
   let lastJoinArgs = null;
   let lastThumb = null;
   let lastSentAt = 0;
+  let connectStartedAt = 0;
+  let captureFrameFn = null;
 
   function showView(name) {
     viewLanding.classList.toggle("hidden", name !== "landing");
@@ -76,7 +78,6 @@
   function getIceConfig() {
     const iceServers = [
       { urls: "stun:stun.l.google.com:19302" },
-      { urls: "stun:stun1.l.google.com:19302" },
     ];
     const turnUrl = turnUrlInput.value.trim();
     if (turnUrl) {
@@ -85,7 +86,7 @@
       if (turnPassInput.value) entry.credential = turnPassInput.value;
       iceServers.push(entry);
     }
-    return { iceServers };
+    return { iceServers, iceCandidatePoolSize: 2 };
   }
 
   function randomToken(len) {
@@ -833,7 +834,10 @@
     reconnectDelayMs = 1500;
     lastJoinArgs = { code, password, name };
     $("btn-start-share").disabled = true;
-    setJoinStatus("wait", "Select Screen...", "Choose a screen or window in the browser prompt.");
+    setJoinStatus("wait", "Select Screen...", "Pre-warming signaling while you choose a screen...");
+
+    // Pre-warm PeerJS signaling in parallel with getDisplayMedia() so connection is instant
+    prewarmClientPeer();
 
     try {
       localStream = await navigator.mediaDevices.getDisplayMedia({
@@ -858,11 +862,84 @@
       track.addEventListener("ended", () => stopParticipantShare("Screen sharing stopped from browser bar.", true));
     }
 
+    connectStartedAt = performance.now();
     connectParticipantPeer();
+  }
+
+  function prewarmClientPeer() {
+    if (clientPeer && !clientPeer.destroyed) return;
+    clientPeer = new Peer({ config: getIceConfig(), debug: 1 });
+    clientPeer.on("disconnected", () => {
+      if (!userStopped && clientPeer && !clientPeer.destroyed) {
+        try { clientPeer.reconnect(); } catch (_) {}
+      }
+    });
+    clientPeer.on("error", (err) => {
+      if (hasLiveCaptureTrack() && !userStopped) {
+        scheduleParticipantReconnect(`Host unreachable (${err.type || err.message}). Retrying...`);
+      }
+    });
   }
 
   function hasLiveCaptureTrack() {
     return Boolean(localStream && localStream.getVideoTracks().some((t) => t.readyState === "live"));
+  }
+
+  function openDataChannelToHost() {
+    if (userStopped || !lastJoinArgs || !hasLiveCaptureTrack() || !clientPeer || !clientPeer.open) return;
+    const { code, password, name } = lastJoinArgs;
+    if (clientConn) {
+      try { clientConn.close(); } catch (_) {}
+      clientConn = null;
+    }
+
+    clientConn = clientPeer.connect(codeToPeerId(code), {
+      reliable: true,
+      metadata: { name },
+    });
+
+    clientConn.on("open", () => {
+      reconnectDelayMs = 1500;
+      lastPongAt = Date.now();
+      clientConn.send({ type: "HELLO", name, password });
+
+      keepaliveTimer = setInterval(() => {
+        if (!clientConn || !clientConn.open) return;
+        if (Date.now() - lastPongAt > PONG_TIMEOUT_MS) {
+          scheduleParticipantReconnect("Host heartbeat timeout. Reconnecting...");
+          return;
+        }
+        try { clientConn.send({ type: "PING", ts: Date.now() }); } catch (_) {}
+      }, PING_INTERVAL_MS);
+    });
+
+    clientConn.on("data", (msg) => {
+      if (!msg || typeof msg !== "object") return;
+      lastPongAt = Date.now();
+      if (msg.type === "PONG") return;
+
+      if (msg.type === "AWAITING_APPROVAL") {
+        setJoinStatus("wait", "Awaiting Host Approval", "Authenticated. Waiting for Host to approve...");
+      } else if (msg.type === "APPROVED") {
+        isApproved = true;
+        activeProfile = msg.profile || { ...GRID_PROFILE };
+        const sec = connectStartedAt ? ((performance.now() - connectStartedAt) / 1000).toFixed(1) : "0.0";
+        setJoinStatus("ok", "Sharing Live", `Connected in ${sec}s · ${activeProfile.width}×${activeProfile.height} @ ${activeProfile.fps} FPS`);
+        startCaptureLoop();
+        if (captureFrameFn) captureFrameFn();
+      } else if (msg.type === "SET_PROFILE" && msg.profile) {
+        activeProfile = msg.profile;
+        setJoinStatus("ok", "Sharing Live", `Encrypted stream (${activeProfile.width}×${activeProfile.height} @ ${activeProfile.fps} FPS)`);
+        lastThumb = null;
+        restartWorkerInterval();
+        if (captureFrameFn) captureFrameFn();
+      } else if (msg.type === "REJECTED") {
+        stopParticipantShare(msg.reason || "Rejected by Host.", Boolean(msg.fatal));
+      }
+    });
+
+    clientConn.on("close", () => scheduleParticipantReconnect("Connection dropped. Reconnecting..."));
+    clientConn.on("error", () => scheduleParticipantReconnect("Connection error. Reconnecting..."));
   }
 
   function connectParticipantPeer() {
@@ -872,76 +949,20 @@
       clearInterval(keepaliveTimer);
       keepaliveTimer = null;
     }
-    if (clientConn) {
-      try { clientConn.close(); } catch (_) {}
-      clientConn = null;
-    }
-    if (clientPeer) {
-      try { clientPeer.destroy(); } catch (_) {}
-      clientPeer = null;
-    }
 
     setJoinStatus("wait", "Connecting to Host...", "Establishing encrypted peer-to-peer WebRTC link.");
-    clientPeer = new Peer({ config: getIceConfig(), debug: 1 });
 
-    clientPeer.on("open", () => {
-      if (userStopped) return;
-      const { code, password, name } = lastJoinArgs;
-      clientConn = clientPeer.connect(codeToPeerId(code), {
-        reliable: true,
-        metadata: { name },
-      });
-
-      clientConn.on("open", () => {
-        reconnectDelayMs = 1500;
-        lastPongAt = Date.now();
-        clientConn.send({ type: "HELLO", name, password });
-
-        keepaliveTimer = setInterval(() => {
-          if (!clientConn || !clientConn.open) return;
-          if (Date.now() - lastPongAt > PONG_TIMEOUT_MS) {
-            scheduleParticipantReconnect("Host heartbeat timeout. Reconnecting...");
-            return;
-          }
-          try { clientConn.send({ type: "PING", ts: Date.now() }); } catch (_) {}
-        }, PING_INTERVAL_MS);
-      });
-
-      clientConn.on("data", (msg) => {
-        if (!msg || typeof msg !== "object") return;
-        lastPongAt = Date.now();
-        if (msg.type === "PONG") return;
-
-        if (msg.type === "AWAITING_APPROVAL") {
-          setJoinStatus("wait", "Awaiting Host Approval", "Authenticated. Waiting for Host to approve...");
-        } else if (msg.type === "APPROVED") {
-          isApproved = true;
-          activeProfile = msg.profile || { ...GRID_PROFILE };
-          setJoinStatus("ok", "Sharing Live", `Encrypted stream (${activeProfile.width}×${activeProfile.height} @ ${activeProfile.fps} FPS)`);
-          startCaptureLoop();
-        } else if (msg.type === "SET_PROFILE" && msg.profile) {
-          activeProfile = msg.profile;
-          setJoinStatus("ok", "Sharing Live", `Encrypted stream (${activeProfile.width}×${activeProfile.height} @ ${activeProfile.fps} FPS)`);
-          lastThumb = null;
-          restartWorkerInterval();
-        } else if (msg.type === "REJECTED") {
-          stopParticipantShare(msg.reason || "Rejected by Host.", Boolean(msg.fatal));
-        }
-      });
-
-      clientConn.on("close", () => scheduleParticipantReconnect("Connection dropped. Reconnecting..."));
-      clientConn.on("error", () => scheduleParticipantReconnect("Connection error. Reconnecting..."));
-    });
-
-    clientPeer.on("disconnected", () => {
-      if (!userStopped && clientPeer && !clientPeer.destroyed) {
-        try { clientPeer.reconnect(); } catch (_) {}
+    if (clientPeer && !clientPeer.destroyed) {
+      if (clientPeer.open) {
+        openDataChannelToHost();
+      } else {
+        clientPeer.once("open", openDataChannelToHost);
       }
-    });
+      return;
+    }
 
-    clientPeer.on("error", (err) => {
-      scheduleParticipantReconnect(`Host unreachable (${err.type || err.message}). Retrying...`);
-    });
+    prewarmClientPeer();
+    clientPeer.once("open", openDataChannelToHost);
   }
 
   function scheduleParticipantReconnect(reasonText) {
@@ -992,7 +1013,7 @@
     captureWorker = new Worker(workerUrl);
     URL.revokeObjectURL(workerUrl);
 
-    captureWorker.onmessage = () => {
+    captureFrameFn = () => {
       if (!isApproved || !clientConn || !clientConn.open || video.readyState < 2) return;
       if (clientConn.dataChannel && clientConn.dataChannel.bufferedAmount > MAX_BUFFERED_BYTES) return;
 
@@ -1024,6 +1045,8 @@
         activeProfile.quality
       );
     };
+
+    captureWorker.onmessage = captureFrameFn;
 
     restartWorkerInterval();
   }
@@ -1071,6 +1094,7 @@
       captureWorker.terminate();
       captureWorker = null;
     }
+    captureFrameFn = null;
     if (stopCapture) {
       releaseClientWakeLock();
       if (localStream) {
@@ -1110,7 +1134,10 @@
   // ---------------- EVENTS & ROUTING ----------------
 
   $("btn-go-host").onclick = () => startHostSession(null);
-  $("btn-go-join").onclick = () => showView("join");
+  $("btn-go-join").onclick = () => {
+    showView("join");
+    prewarmClientPeer();
+  };
   $("btn-back-home").onclick = () => {
     cleanupHost(true);
     stopParticipantShare("Returned home.", true);
@@ -1184,6 +1211,7 @@
   if (invited) {
     $("join-code").value = invited.toUpperCase();
     showView("join");
+    prewarmClientPeer();
   } else {
     const savedHost = loadHostSessionState();
     if (savedHost) {
